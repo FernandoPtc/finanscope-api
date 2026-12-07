@@ -45,11 +45,11 @@ jobs:
       - run: python -m pytest -q
   docker:
     runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: ci-only-compose-password-123456
     steps:
       - uses: actions/checkout@v4
       - name: Build and smoke test Compose
-        env:
-          POSTGRES_PASSWORD: ci-only-compose-password-123456
         run: |
           docker compose config --quiet
           docker compose up --build -d
