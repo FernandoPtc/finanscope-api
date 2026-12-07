@@ -3,7 +3,7 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import Date, DateTime, Enum as SqlEnum, Integer, Numeric, String, UniqueConstraint
+from sqlalchemy import ForeignKey, Date, DateTime, Enum as SqlEnum, Integer, Numeric, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -16,6 +16,8 @@ def _enum_values(enum_type: type) -> list[str]:
 
 class Lancamento(Base):
     __tablename__ = "lancamentos"
+    __table_args__ = (UniqueConstraint("user_id", "fingerprint", name="uq_lancamento_usuario_fingerprint"),)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     data: Mapped[date] = mapped_column(Date, index=True)
@@ -31,7 +33,7 @@ class Lancamento(Base):
         index=True,
     )
     categoria: Mapped[str] = mapped_column(String(80), index=True)
-    fingerprint: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), index=True)
     criado_em: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
@@ -39,8 +41,9 @@ class Lancamento(Base):
 
 class Orcamento(Base):
     __tablename__ = "orcamentos"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     __table_args__ = (
-        UniqueConstraint("ano", "mes", "categoria", name="uq_orcamento_periodo_categoria"),
+        UniqueConstraint("user_id", "ano", "mes", "categoria", name="uq_orcamento_periodo_categoria"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
