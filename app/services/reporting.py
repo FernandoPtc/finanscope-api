@@ -23,13 +23,13 @@ def limites_mes(ano: int, mes: int) -> tuple[date, date]:
     return inicio, fim
 
 
-def relatorio_mensal(session: Session, ano: int, mes: int) -> dict:
+def relatorio_mensal(session: Session, ano: int, mes: int, user_id: int) -> dict:
     inicio, fim = limites_mes(ano, mes)
     lancamentos = session.scalars(
-        select(Lancamento).where(Lancamento.data >= inicio, Lancamento.data < fim)
+        select(Lancamento).where(Lancamento.user_id == user_id, Lancamento.data >= inicio, Lancamento.data < fim)
     ).all()
     orcamentos = session.scalars(
-        select(Orcamento).where(Orcamento.ano == ano, Orcamento.mes == mes)
+        select(Orcamento).where(Orcamento.user_id == user_id, Orcamento.ano == ano, Orcamento.mes == mes)
     ).all()
 
     receitas = sum(
@@ -81,12 +81,12 @@ def adicionar_meses(mes_atual: date, deslocamento: int) -> date:
     return date(ano, mes_zero + 1, 1)
 
 
-def tendencia_mensal(session: Session, quantidade: int) -> list[dict]:
+def tendencia_mensal(session: Session, quantidade: int, user_id: int) -> list[dict]:
     mes_corrente = date.today().replace(day=1)
     inicio = adicionar_meses(mes_corrente, -(quantidade - 1))
     fim = adicionar_meses(mes_corrente, 1)
     lancamentos = session.scalars(
-        select(Lancamento).where(Lancamento.data >= inicio, Lancamento.data < fim)
+        select(Lancamento).where(Lancamento.user_id == user_id, Lancamento.data >= inicio, Lancamento.data < fim)
     ).all()
 
     totais: dict[tuple[int, int], list[Decimal]] = defaultdict(lambda: [ZERO, ZERO])
