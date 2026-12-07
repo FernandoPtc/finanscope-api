@@ -1,123 +1,24 @@
-"""Leitura, validação, normalização e deduplicação dos CSVs financeiros."""
-
+"""CSV import transaction with per-user deduplication."""
 import csv
-import hashlib
 import io
-import re
-import unicodedata
-from datetime import date
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-
-from app.enums import TipoLancamento
 from app.models import Lancamento
+from app.services.csv_validation import (
+    CsvInvalido, TAMANHO_MAXIMO, LINHAS_MAXIMAS, TAMANHO_LOTE_HASH,
+    CAMPOS_OBRIGATORIOS, _parse_linha, normalizar_categoria,
+)
 
 
-CENTAVO = Decimal("0.01")
-CAMPOS_OBRIGATORIOS = {"data", "descricao", "valor", "tipo", "categoria"}
-TAMANHO_MAXIMO = 5 * 1024 * 1024
-LINHAS_MAXIMAS = 10_000
-TAMANHO_LOTE_HASH = 500
-
-
-class CsvInvalido(ValueError):
-    """Indica um CSV que não pode ser processado como arquivo de lançamentos."""
-
-
-def normalizar_texto(valor: str) -> str:
-    texto = unicodedata.normalize("NFKC", valor)
-    return " ".join(texto.strip().split())
-
-
-def normalizar_categoria(valor: str) -> str:
-    texto = normalizar_texto(valor)
-    if not texto:
-        raise ValueError("categoria vazia")
-    return texto.title()
-
-
-def _chave_fingerprint(valor: str) -> str:
-    return normalizar_texto(valor).casefold()
-
-
-def _ler_valor(valor: str) -> Decimal:
-    texto = valor.strip().replace("R$", "").replace(" ", "")
-    if not texto:
-        raise ValueError("valor vazio")
-    if "," in texto and "." in texto:
-        if texto.rfind(",") > texto.rfind("."):
-            texto = texto.replace(".", "").replace(",", ".")
-        else:
-            texto = texto.replace(",", "")
-    elif "," in texto:
-        texto = texto.replace(",", ".")
+def _linhas_csv(leitor):
+    """Convert parser failures to a controlled import error before committing."""
     try:
-        numero = Decimal(texto)
-    except InvalidOperation as exc:
-        raise ValueError("valor não é um número válido") from exc
-    if not numero.is_finite() or numero <= 0:
-        raise ValueError("valor deve ser positivo")
-    if numero > Decimal("9999999999.99"):
-        raise ValueError("valor excede o máximo aceito de 9.999.999.999,99")
-    try:
-        return numero.quantize(CENTAVO, rounding=ROUND_HALF_UP)
-    except InvalidOperation as exc:
-        raise ValueError("valor excede o limite de precisão aceito") from exc
+        yield from leitor
+    except csv.Error as exc:
+        raise CsvInvalido("CSV malformado ou com campo maior que o limite aceito") from exc
 
 
-def _fingerprint(
-    dia: date,
-    descricao: str,
-    valor: Decimal,
-    tipo: TipoLancamento,
-    categoria: str,
-) -> str:
-    partes = (
-        dia.isoformat(),
-        _chave_fingerprint(descricao),
-        format(valor, ".2f"),
-        tipo.value,
-        _chave_fingerprint(categoria),
-    )
-    conteudo = "|".join(partes).encode("utf-8")
-    return hashlib.sha256(conteudo).hexdigest()
-
-
-def _parse_linha(row: dict[str, str | None]) -> tuple[dict, str]:
-    try:
-        dia = date.fromisoformat((row.get("data") or "").strip())
-    except ValueError as exc:
-        raise ValueError("data inválida; use AAAA-MM-DD") from exc
-
-    descricao = normalizar_texto(row.get("descricao") or "")
-    if not descricao or len(descricao) > 180:
-        raise ValueError("descrição deve ter entre 1 e 180 caracteres")
-
-    try:
-        tipo = TipoLancamento((row.get("tipo") or "").strip().casefold())
-    except ValueError as exc:
-        raise ValueError("tipo deve ser 'despesa' ou 'receita'") from exc
-
-    categoria = normalizar_categoria(row.get("categoria") or "")
-    if len(categoria) > 80:
-        raise ValueError("categoria deve ter no máximo 80 caracteres")
-
-    valor = _ler_valor(row.get("valor") or "")
-    fingerprint = _fingerprint(dia, descricao, valor, tipo, categoria)
-    dados = {
-        "data": dia,
-        "descricao": descricao,
-        "valor": valor,
-        "tipo": tipo,
-        "categoria": categoria,
-        "fingerprint": fingerprint,
-    }
-    return dados, fingerprint
-
-
-def importar_csv(conteudo: bytes, session: Session) -> dict:
+def importar_csv(conteudo: bytes, session: Session, user_id: int) -> dict:
     if len(conteudo) > TAMANHO_MAXIMO:
         raise CsvInvalido("o arquivo excede o limite de 5 MB")
     try:
@@ -131,10 +32,16 @@ def importar_csv(conteudo: bytes, session: Session) -> dict:
     except csv.Error:
         delimitador = ","
 
-    leitor = csv.DictReader(io.StringIO(texto), delimiter=delimitador)
-    if not leitor.fieldnames:
+    leitor = csv.DictReader(io.StringIO(texto), delimiter=delimitador, strict=True)
+    try:
+        campos = leitor.fieldnames
+    except csv.Error as exc:
+        raise CsvInvalido("cabecalho CSV malformado ou maior que o limite aceito") from exc
+    if not campos:
         raise CsvInvalido("o arquivo não possui cabeçalho")
     leitor.fieldnames = [campo.strip().casefold() for campo in leitor.fieldnames]
+    if len(leitor.fieldnames) != len(set(leitor.fieldnames)):
+        raise CsvInvalido("o cabecalho possui colunas repetidas")
     faltando = CAMPOS_OBRIGATORIOS - set(leitor.fieldnames)
     if faltando:
         nomes = ", ".join(sorted(faltando))
@@ -147,7 +54,7 @@ def importar_csv(conteudo: bytes, session: Session) -> dict:
     duplicados_no_arquivo = 0
     linhas_lidas = 0
 
-    for linha, row in enumerate(leitor, start=2):
+    for linha, row in enumerate(_linhas_csv(leitor), start=2):
         if not row or not any(valor and valor.strip() for valor in row.values() if isinstance(valor, str)):
             continue
         linhas_lidas += 1
@@ -176,12 +83,12 @@ def importar_csv(conteudo: bytes, session: Session) -> dict:
         lote = fingerprints[inicio:inicio + TAMANHO_LOTE_HASH]
         if lote:
             encontrados = session.scalars(
-                select(Lancamento.fingerprint).where(Lancamento.fingerprint.in_(lote))
+                select(Lancamento.fingerprint).where(Lancamento.user_id == user_id, Lancamento.fingerprint.in_(lote))
             ).all()
             existentes.update(encontrados)
 
     novos = [
-        Lancamento(**registro)
+        Lancamento(user_id=user_id, **registro)
         for registro in registros
         if registro["fingerprint"] not in existentes
     ]
